@@ -4,7 +4,8 @@ import CryptoKit
 final class AppDataStore {
     static let defaultPort: Int64 = 18080
     static let proofCacheMax = 200
-    static let proofItemsMax = 500
+    // 单篇校对结果条目上限；分片校对支持 10 万字后建议条目会超过旧的 500，放宽到 2000。
+    static let proofItemsMax = 2000
     static let defaultDailyGoal: Int64 = 1000
     static let defaultReminderTime = "20:00"
     static let defaultIntents = ["错字/病句检查", "结构诊断", "续写"]
@@ -48,6 +49,8 @@ final class AppDataStore {
         s["settings"] = settingsConfig(cfg)
         s["ui"] = (cfg["ui"] as? [String: Any]).map { deepCopy($0) } ?? [String: Any]()
         s["proofread"] = normalizeProofread(cfg["proofread"])
+        // 四权限 → 会话挂牌（缺省全空 ⇒ 单会话挂牌，与 PC main.js 同口径）
+        s["coachRole"] = normalizeCoachRole(cfg["coachRole"])
         s["writingPrefs"] = normalizeWritingPrefs(cfg["writingPrefs"] as? [String: Any])
         // 记录板（笔记/待办/预览缓存，按 relPath 分文档）。2026-11-13 前原生白名单漏接 board，
         // 导致 iPad 端 saveConfig({board}) 被静默丢弃、重启即丢；补齐后与 PC main.js 同口径。
@@ -120,6 +123,12 @@ final class AppDataStore {
         if patch["proofread"] != nil {
             next["proofread"] = normalizeProofread(patch["proofread"])
         }
+        // 四权限 → 会话挂牌：prev 打底浅合并后整体白名单归一化（非法/空白 sessionId 不落盘）
+        if patch["coachRole"] != nil {
+            var merged = asMap(prev["coachRole"])
+            for (k, v) in asMap(patch["coachRole"]) { merged[k] = v }
+            next["coachRole"] = normalizeCoachRole(merged)
+        }
         if patch["send"] != nil {
             let p = asMap(patch["send"])
             next["send"] = ["intents": normalizeIntentList(p["intents"])]
@@ -190,6 +199,7 @@ final class AppDataStore {
         configView["pomodoro"] = next["pomodoro"] ?? NSNull()
         configView["ui"] = next["ui"] ?? NSNull()
         configView["proofread"] = next["proofread"] ?? NSNull()
+        configView["coachRole"] = next["coachRole"] ?? NSNull()
         configView["writingPrefs"] = next["writingPrefs"] ?? NSNull()
 
         return [
@@ -621,6 +631,29 @@ final class AppDataStore {
         let s = (o["sessionId"] as? String)?.trimmingJava() ?? ""
         let valid = Self.sessionPattern.hasMatch(s) ? s : ""
         return ["sessionId": valid]
+    }
+
+    // MARK: - 创作教练四权限 → 会话挂牌（2026-11-13 P3，对齐 PC coach-role.js normalizeConfig）
+    // 四身份 + 默认会话；每个 sessionId 复用 sessionPattern 校验，非法/空白回落空串（= 单会话挂牌）。
+    // 只做白名单清洗，不创建/归档/删除会话；未知键一律剔除。
+    private static let coachRoleIds = ["reader", "editor", "discussor", "instructor"]
+
+    private func normalizeCoachRole(_ raw: Any?) -> [String: Any] {
+        let o = asMap(raw)
+        func clean(_ v: Any?) -> String {
+            let s = (v as? String)?.trimmingJava() ?? ""
+            return Self.sessionPattern.hasMatch(s) ? s : ""
+        }
+        var sessions: [String: Any] = [:]
+        let rawSessions = asMap(o["sessions"])
+        for role in Self.coachRoleIds {
+            let sid = clean(rawSessions[role])
+            if !sid.isEmpty { sessions[role] = sid }
+        }
+        return [
+            "defaultSessionId": clean(o["defaultSessionId"]),
+            "sessions": sessions
+        ]
     }
 
     private func normalizeWritingPrefs(_ raw: [String: Any]?) -> [String: Any] {

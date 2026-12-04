@@ -265,6 +265,44 @@ final class AppDataStoreTests: XCTestCase {
         XCTAssertEqual(dict(data.getState(), "proofread")["sessionId"] as? String, "")
     }
 
+    // MARK: - 创作教练四权限 → 会话挂牌 coachRole（2026-11-13 P3，对齐 PC coach-role.js）
+    func testCoachRoleDefaultsAreEmptyShape() {
+        let cr = dict(data.getState(), "coachRole")
+        XCTAssertEqual(cr["defaultSessionId"] as? String, "")
+        let sessions = dict(cr, "sessions")
+        XCTAssertTrue(sessions.isEmpty, "缺省不应预置任何身份会话（单会话挂牌零突变）")
+    }
+
+    func testCoachRolePersistsValidSessionsAndDropsBad() {
+        save(["coachRole": [
+            "defaultSessionId": "session-default",
+            "sessions": [
+                "reader": "session-reader",
+                "editor": "session-editor",
+                "discussor": "nope",        // 非法 session 形态（无 session- 前缀）→ 清洗剔除
+                "instructor": "  "          // 空白 → 不落盘
+            ],
+            "hacker": "session-unknown"     // 未知身份键 → 剔除
+        ]])
+        let cr = dict(data.getState(), "coachRole")
+        XCTAssertEqual(cr["defaultSessionId"] as? String, "session-default")
+        let sessions = dict(cr, "sessions")
+        XCTAssertEqual(sessions["reader"] as? String, "session-reader")
+        XCTAssertEqual(sessions["editor"] as? String, "session-editor")
+        XCTAssertNil(sessions["discussor"], "非法 sessionId 应整条剔除而非留空键")
+        XCTAssertNil(sessions["instructor"])
+        XCTAssertNil(sessions["hacker"], "未知身份键必须剔除")
+    }
+
+    func testCoachRoleShallowMergeKeepsOtherRoles() {
+        save(["coachRole": ["sessions": ["reader": "session-reader1", "editor": "session-editor1"]]])
+        // 只改 editor，reader 应经 prev 打底保留
+        save(["coachRole": ["sessions": ["editor": "session-editor2"]]])
+        let sessions = dict(dict(data.getState(), "coachRole"), "sessions")
+        XCTAssertEqual(sessions["reader"] as? String, "session-reader1", "浅合并不应丢掉未提及的身份")
+        XCTAssertEqual(sessions["editor"] as? String, "session-editor2")
+    }
+
     func testSaveWritingPrefs() {
         save(["writingPrefs": ["dailyGoal": 200000, "reminderEnabled": false,
                                "reminderTime": "09:05"]])
@@ -540,20 +578,20 @@ final class AppDataStoreTests: XCTestCase {
 
     // MARK: - 校对缓存
 
-    func testProofSaveTruncates500AndLoad() {
-        let items: [Any] = (0..<600).map { ["i": $0] }
+    func testProofSaveTruncates2000AndLoad() {
+        let items: [Any] = (0..<2100).map { ["i": $0] }
         let s = data.proofSave(root: dir.path,
                                payload: ["relPath": " 作品/x.md ",
                                          "docHash": "h1", "requestId": "r1", "items": items])
         XCTAssertTrue((s["ok"] as? Bool) == true)
-        XCTAssertEqual(s["count"] as? Int64, 500)
+        XCTAssertEqual(s["count"] as? Int64, 2000)
 
         let load = data.proofLoad(root: dir.path, relPath: "作品/x.md")
         let report = dict(load, "report")
         XCTAssertEqual(report["relPath"] as? String, "作品/x.md", "relPath trim 后落盘")
         XCTAssertEqual(report["docHash"] as? String, "h1")
         XCTAssertEqual(report["requestId"] as? String, "r1")
-        XCTAssertEqual((report["items"] as? [Any])?.count, 500)
+        XCTAssertEqual((report["items"] as? [Any])?.count, 2000)
     }
 
     func testProofSaveRejectsBadPayload() {
