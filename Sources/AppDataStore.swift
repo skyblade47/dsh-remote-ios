@@ -123,10 +123,19 @@ final class AppDataStore {
         if patch["proofread"] != nil {
             next["proofread"] = normalizeProofread(patch["proofread"])
         }
-        // 四权限 → 会话挂牌：prev 打底浅合并后整体白名单归一化（非法/空白 sessionId 不落盘）
+        // 四权限 → 会话挂牌：prev 打底，sessions 子层也要合并（只改一个身份不能丢掉其他身份），
+        // 最后整体白名单归一化（非法/空白 sessionId 不落盘）。
         if patch["coachRole"] != nil {
             var merged = asMap(prev["coachRole"])
-            for (k, v) in asMap(patch["coachRole"]) { merged[k] = v }
+            for (k, v) in asMap(patch["coachRole"]) {
+                if k == "sessions" {
+                    var sessions = asMap(merged["sessions"])
+                    for (rk, rv) in asMap(v) { sessions[rk] = rv }
+                    merged["sessions"] = sessions
+                } else {
+                    merged[k] = v
+                }
+            }
             next["coachRole"] = normalizeCoachRole(merged)
         }
         if patch["send"] != nil {
