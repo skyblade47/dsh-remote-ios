@@ -33,9 +33,20 @@
   var SEVERITIES = ['must', 'should', 'nice']
   var KIND = 'proofread' // 首版只做错字/病句（用户 2026-09-28 拍 D-2）
 
+  // ── 分片常量（一处可改；net 层通过导出引用，不另立副本）──────────────────
+  // 口径与 Send.countChars 同源：**去空白后的字数**。单片守住模型上下文，整篇放宽到 10 万字。
+  var CHUNK_TARGET = 20000   // 单片去空白字数目标（≈原硬限，模型上下文/耗时/JSON 稳定性的安全档）
+  var MAX_TOTAL = 100000     // 整篇去空白字数上限（用户 2026-11-28 拍：约 5 片）
+  var MAX_CHUNKS = 8         // 防御性片数上限（理论 5 片，留余量挡空白膨胀）
+
   // ── 小工具 ──────────────────────────────────────────────────────────────
 
   function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v) }
+
+  /** 去空白后的字数（与 send.js 的 countChars 同正则；本地自带以保持本模块零依赖、node 可单测） */
+  function countChars(s) {
+    return String(s == null ? '' : s).replace(/\s+/g, '').length
+  }
 
   /** 三引号避让：正文里出现 `"""` 时替换，避免提前闭合包裹块（与 send.js 同口径） */
   function escTriple(s) {
@@ -68,7 +79,10 @@
     opts = opts || {}
     var doc = docLabel(opts.docName)
     var requestId = String(opts.requestId == null ? '' : opts.requestId)
-    var text = opts.text == null ? '' : String(opts.text)
+    // 分片模式：正文包本片文本 chunkText；不传则与历史行为逐字一致（整篇内联）。
+    var chunk = isObj(opts.chunk) ? opts.chunk : null
+    var bodyText = chunk ? String(opts.chunkText == null ? '' : opts.chunkText)
+      : (opts.text == null ? '' : String(opts.text))
     var L = [
       '【写作客户端 · 校对请求 v' + PROMPT_VERSION + '｜请转派给校对流程】',
       '你是中文校对助手。只检查**错字 / 病句 / 标点**三类问题，**不要改写正文**。',
@@ -84,6 +98,14 @@
       '   客户端定位以 original 文本为准，两者冲突时以文本为准。',
       '5. severity 只能取：must（必改）· should（建议改）· nice（可选润色）。',
       '6. 没有问题时 items 给空数组（[]），**不要编造**。',
+    ]
+    // 分片时改写第 4 条的偏移口径：模型只看得到本片，偏移须相对本片起始（片首=0）。
+    if (chunk) {
+      L[L.length - 3] = '4. 本正文是**第 ' + Number(chunk.index) + ' / ' + Number(chunk.total) +
+        ' 片**（整篇已分片校对）；start / end 相对**本片起始**计数（本片第一个字符 = 0，end 不含），仅作辅助定位用；'
+      L.push('   original 仍须与本片正文逐字一致，客户端会按片基址还原到整篇位置。')
+    }
+    L.push(
       '',
       '输出格式：',
       '```json',
@@ -99,8 +121,8 @@
       '```',
       '',
       '正文（三引号之间，逐字为准）：',
-      '"""' + escTriple(text) + '"""',
-    ]
+      '"""' + escTriple(bodyText) + '"""',
+    )
     return L.join('\n')
   }
 
@@ -584,6 +606,164 @@
 
   // ── ⑥ 侧栏排序与计数 ────────────────────────────────────────────────────
 
+  // ── 分片：切分 / 偏移重映射 / 多片合并（纯函数，node 可单测）──────────────
+
+  var SENT_BREAK = /[。！？；…!?;]/  // 段内仍超长时的句读边界
+
+  /**
+   * 把整篇正文切成若干片（**raw slice，绝不 trim/normalize**）。
+   *
+   * 不变量（测试钉死）：`chunks.map(c => c.text).join('') === text`，
+   * 且每片 `start/end` 是相对**原始 text** 的索引 —— 偏移重映射全靠它，任何归一化都会让基址漂。
+   *
+   * 预算按**去空白字数** `countChars` 计（与入口上限同口径）；切分边界优先换行、再退句读、
+   * 最后才硬切（标 `hard:true`）。fail-soft：空文本/超限/片数超防都返回 `{ok:false,error}`，不抛。
+   */
+  function splitChunks(text, opts) {
+    var s = String(text == null ? '' : text)
+    var target = (opts && Number(opts.chunkTarget)) || CHUNK_TARGET
+    var maxTotal = (opts && Number(opts.maxTotal)) || MAX_TOTAL
+    var maxChunks = (opts && Number(opts.maxChunks)) || MAX_CHUNKS
+    if (!countChars(s)) return { ok: false, error: '正文为空，无法校对', chunks: [] }
+    if (countChars(s) > maxTotal) {
+      return { ok: false, error: '正文超过 ' + maxTotal + ' 字（去空白），请拆成更小的文档再校对', chunks: [] }
+    }
+
+    // ① 按换行切段（保留分隔用的位置信息：段文本 + 它在原文的起点）。
+    //    段含其结尾的 '\n'，起点直接用切片起点 from（raw 索引，保证后续 join 还原逐字相等）。
+    var paras = []
+    var from = 0
+    for (var i = 0; i <= s.length; i++) {
+      if (i === s.length || s.charAt(i) === '\n') {
+        paras.push({ text: s.slice(from, i + (i === s.length ? 0 : 1)), start: from })
+        from = i + 1
+      }
+    }
+
+    // ② 贪心打包：累计去空白字数不超 target 就并入当前片；否则封片新开。
+    var chunks = []
+    var cur = null
+    var pushChunk = function (rawStart, rawEnd, hard) {
+      var piece = s.slice(rawStart, rawEnd)
+      chunks.push({
+        index: chunks.length,
+        text: piece,
+        start: rawStart,
+        end: rawEnd,
+        chars: countChars(piece),
+        hard: hard === true,
+      })
+    }
+    for (var p = 0; p < paras.length; p++) {
+      var para = paras[p]
+      var paraChars = countChars(para.text)
+      if (paraChars > target) {
+        // 单段就超片：先把当前片封掉，再在段内按句读/硬切。
+        if (cur) { pushChunk(cur.start, cur.end, false); cur = null }
+        var sub = splitLongSegment(s, para.start, para.start + para.text.length, target)
+        for (var q = 0; q < sub.length; q++) pushChunk(sub[q].start, sub[q].end, sub[q].hard)
+        continue
+      }
+      if (!cur) { cur = { start: para.start, end: para.start + para.text.length, chars: paraChars } }
+      else if (cur.chars + paraChars <= target) {
+        cur.end = para.start + para.text.length
+        cur.chars += paraChars
+      } else {
+        pushChunk(cur.start, cur.end, false)
+        cur = { start: para.start, end: para.start + para.text.length, chars: paraChars }
+      }
+    }
+    if (cur) pushChunk(cur.start, cur.end, false)
+
+    if (chunks.length > maxChunks) {
+      return { ok: false, error: '分片数 ' + chunks.length + ' 超过防御上限 ' + maxChunks + '，请拆小文档', chunks: [] }
+    }
+    return { ok: true, chunks: chunks }
+  }
+
+  /**
+   * 段内切分：先在句读边界（。！？；…等）收束，仍超出 target 的尾段做 raw 硬切。
+   * 返回 `[{start,end,hard}]`，区间首尾相接、并集恰为 [segStart, segEnd)。
+   */
+  function splitLongSegment(s, segStart, segEnd, target) {
+    var out = []
+    var winStart = segStart
+    var winChars = 0
+    var mark = segStart // 当前片内"最后一个句读边界的下一个位置"
+    for (var i = segStart; i < segEnd; i++) {
+      var ch = s.charAt(i)
+      if (!/\s/.test(ch)) winChars++
+      if (SENT_BREAK.test(ch)) mark = i + 1
+      if (winChars >= target) {
+        var cut = mark > winStart ? mark : i + 1 // 没有句读可用 ⇒ 在当前字符后硬切
+        out.push({ start: winStart, end: cut, hard: mark <= winStart })
+        winStart = cut
+        winChars = countChars(s.slice(winStart, i + 1))
+        mark = winStart
+      }
+    }
+    if (winStart < segEnd) out.push({ start: winStart, end: segEnd, hard: false })
+    return out
+  }
+
+  /**
+   * 把片内（相对片首）的 start/end 加上该片在整篇的 raw 基址。**浅拷贝、不改入参**；
+   * start/end 为 null（模型没给偏移）时原样保留。
+   */
+  function shiftItemOffsets(items, base) {
+    var b = Number(base) || 0
+    return (Array.isArray(items) ? items : []).map(function (it) {
+      var cp = {}
+      for (var k in it) if (Object.prototype.hasOwnProperty.call(it, k)) cp[k] = it[k]
+      if (typeof cp.start === 'number') cp.start = cp.start + b
+      if (typeof cp.end === 'number') cp.end = cp.end + b
+      return cp
+    })
+  }
+
+  /**
+   * 合并多片校对结果。
+   *
+   * 入参 `chunkResults` 每项：`{index, requestId, expectId, items, matched}`。
+   * 🔴 **分片模式强制 matched===true**：pickReport 的"没带 id 兜底"（matched:false）在多片共用同一会话时
+   *    可能错认邻片回复，故这类片一律判失败、绝不并入。
+   * 失败片只登记进 `failedChunks`，不污染成功片 items；成功片逐片加基址后按片序拼接、重排 id 防撞，
+   * 再按 `(original, suggestion, 偏移后 start)` 三元组去重（不同位置的相同 original 是合法重复，不去）。
+   */
+  function mergeChunkReports(chunkResults, chunks) {
+    var list = Array.isArray(chunkResults) ? chunkResults : []
+    var chunkByIndex = {}
+    ;(Array.isArray(chunks) ? chunks : []).forEach(function (c) { chunkByIndex[c.index] = c })
+    var merged = []
+    var failedChunks = []
+    var seen = Object.create(null)
+
+    list.forEach(function (r) {
+      var idx = r && Number(r.index)
+      if (!r || r.matched !== true || !Array.isArray(r.items)) {
+        failedChunks.push({ index: idx, requestId: (r && r.requestId) || '', error: (r && r.error) || '该片未认领到可信回复' })
+        return
+      }
+      var base = chunkByIndex[idx] ? chunkByIndex[idx].start : 0
+      var shifted = shiftItemOffsets(r.items, base)
+      for (var i = 0; i < shifted.length; i++) {
+        var it = shifted[i]
+        it.id = 'c' + idx + '-' + (it.id || ('t' + (i + 1)))
+        var key = String(it.original) + '' + String(it.suggestion) + '' + (typeof it.start === 'number' ? it.start : '')
+        if (seen[key]) continue
+        seen[key] = true
+        merged.push(it)
+      }
+    })
+
+    return {
+      items: merged,
+      matchedAll: failedChunks.length === 0,
+      failedChunks: failedChunks,
+      errors: [],
+    }
+  }
+
   function severityRank(sev) {
     var i = SEVERITIES.indexOf(normSeverity(sev))
     return i < 0 ? 1 : i
@@ -675,7 +855,14 @@
     PROMPT_VERSION: PROMPT_VERSION,
     SEVERITIES: SEVERITIES,
     KIND: KIND,
+    CHUNK_TARGET: CHUNK_TARGET,
+    MAX_TOTAL: MAX_TOTAL,
+    MAX_CHUNKS: MAX_CHUNKS,
+    countChars: countChars,
     buildPrompt: buildPrompt,
+    splitChunks: splitChunks,
+    shiftItemOffsets: shiftItemOffsets,
+    mergeChunkReports: mergeChunkReports,
     buildEnvelope: buildEnvelope,
     extractJson: extractJson,
     scanBalancedObjects: scanBalancedObjects,

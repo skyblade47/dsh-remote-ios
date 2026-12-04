@@ -52,8 +52,10 @@
     matched: false,
     activeId: '',
     busy: false,
-    run: null,      // 本次运行的 AbortController（取消按钮/换文档时 abort）
-    noteExtra: '',  // 高亮不可用之类的附加说明
+    run: null,        // 本次运行的 AbortController（取消按钮/换文档时 abort）
+    noteExtra: '',    // 高亮不可用 / 分片失败之类的附加说明
+    chunkTotal: 0,    // 本次切出的片数（1 = 单篇老路径）
+    failedChunks: [], // 分片模式下未认领到可信回复的片：[{index,requestId,error}]
   }
 
   function bridge() { return window.__wcProofBridge || null }
@@ -234,7 +236,8 @@
    * 读会话失败只累加计数并在状态行如实展示，网络恢复即清零；唯一退出路径＝认领到结果
    * 或用户点「取消等待」（signal abort）。
    */
-  async function pollReport(requestId, signal) {
+  async function pollReport(requestId, signal, label) {
+    var prefix = label ? (label + ' · ') : ''
     var t0 = Date.now()
     var lastProgressAt = t0
     var lastKey = ''
@@ -248,7 +251,7 @@
       var idle = Math.round((Date.now() - lastProgressAt) / 1000)
       var tail = lastFetchErr ? ('读会话失败 ' + fetchFails + ' 次：' + lastFetchErr)
         : ('读到 ' + (lastCount < 0 ? '—' : lastCount + ' 条'))
-      setStatus('校对中…（已等 ' + waited + ' 秒；会话最近一次更新 ' + idle + ' 秒前；' + tail +
+      setStatus(prefix + '校对中…（已等 ' + waited + ' 秒；会话最近一次更新 ' + idle + ' 秒前；' + tail +
         '；可随时点「取消等待」，或切到对话页确认进展）')
 
       var page = null
@@ -277,11 +280,11 @@
           var ts = Proof.turnState(records, requestId)
           if (ts.done && !doneHintShown) {
             doneHintShown = true
-            say('模型似乎已经答完这一轮，但回复里暂未解析出校对 JSON。' +
+            say(prefix + '模型似乎已经答完这一轮，但回复里暂未解析出校对 JSON。' +
               '可切到 [DSH] 页的「文章校对」会话确认实际回复；若确认无望请点「取消等待」。本条提示只出现一次，轮询继续。', false)
           }
           if (!ts.sawPrompt && waited > 30) {
-            setStatus('校对中…（已等 ' + waited + ' 秒；还没在会话里看到本次请求，可能在排队；读到 ' + records.length + ' 条；可点「取消等待」）')
+            setStatus(prefix + '校对中…（已等 ' + waited + ' 秒；还没在会话里看到本次请求，可能在排队；读到 ' + records.length + ' 条；可点「取消等待」）')
           }
         }
       }
@@ -298,39 +301,94 @@
     if (!ctx) { say('请先打开一个文档再校对', true); return }
     var text = b.text() || ''
     if (Send.countChars(text) === 0) { say('正文为空，无法校对', true); return }
-    if (text.length > 20000) { say('正文超过 2 万字，请先剪切到 2 万字以内再校对', true); return }
+    // 口径统一为「去空白字数」（与上一行 countChars 同源）；上限提升到 10 万字，超长走自动分片。
+    if (Proof.countChars(text) > Proof.MAX_TOTAL) {
+      say('正文超过 ' + Proof.MAX_TOTAL + ' 字（去空白），请拆成更小的文档再校对', true)
+      return
+    }
+
+    // 切分（raw slice、绝不 trim，片 start 是整篇原始索引，供偏移重映射）。
+    var split = Proof.splitChunks(text)
+    if (!split.ok) { say(split.error || '正文切分失败，无法校对', true); return }
+    var chunks = split.chunks
+    var multi = chunks.length > 1
 
     var ctl = new AbortController()
     st.run = ctl
     st.items = []
     st.activeId = ''
     st.noteExtra = ''
+    st.chunkTotal = chunks.length
+    st.failedChunks = []
     paint()
     setBusy(true)
 
     try {
       var sid = ensureSession()
-      var rid = uuid()
-      st.requestId = rid
-      setStatus('投递中…')
-      var prompt = Proof.buildPrompt({ docName: ctx.docName, requestId: rid, text: text })
-      var d = await deliverPrompt(sid, rid, prompt, ctl.signal)
-      if (!d.ok) throw new Error('投递失败：' + d.error)
-      var got = await pollReport(rid, ctl.signal)
+      // 🔴 同一会话 queue 模式：必须**顺序** deliver→poll 认领→下一片，严禁并行；每片独立 requestId，
+      //    pickReport 才能从会话尾部精确区分片与片（共用 id 会串台）。
+      var chunkResults = []
+      for (var ci = 0; ci < chunks.length; ci++) {
+        var chunk = chunks[ci]
+        var rid = uuid()
+        var label = multi ? ('第 ' + (ci + 1) + '/' + chunks.length + ' 片') : ''
+        st.requestId = rid
+        setStatus((label ? label + ' · ' : '') + '投递中…')
+        var prompt = Proof.buildPrompt({
+          docName: ctx.docName,
+          requestId: rid,
+          text: text,
+          chunk: multi ? { index: ci + 1, total: chunks.length } : null,
+          chunkText: chunk.text,
+        })
+        var d = await deliverPrompt(sid, rid, prompt, ctl.signal)
+        if (!d.ok) {
+          // 单片投递失败：登记后继续下一片（用户已拍板「保留成功片、标出失败片」），不 throw 不中断整轮。
+          chunkResults.push({ index: ci, requestId: rid, expectId: rid, matched: false, items: [], error: '投递失败：' + d.error })
+          continue
+        }
+        var got = await pollReport(rid, ctl.signal, label)
+        chunkResults.push({
+          index: ci,
+          requestId: rid,
+          expectId: rid,
+          // 分片模式强制 matched===true：没回显 requestId 的兜底回复在多片同会话下可能错认邻片，按失败处理。
+          matched: multi ? got.matched === true : got.matched,
+          items: got.items || [],
+        })
+      }
+
       // 🔴 校对期间用户可能已经切走 ⇒ 这份结果属于**另一篇**，丢弃（否则会给当前文档挂上不相干的建议）
       var nowCtx = bridge().context()
       if (!nowCtx || nowCtx.relPath !== ctx.relPath) {
         say('校对完成，但期间已切换到别的文档 ⇒ 结果未应用（回到原文档时它还在）')
         return
       }
-      st.items = Proof.sortItems(got.items)
-      st.matched = got.matched
-      st.noteExtra = got.matched ? '' : '未能确认这条回复属于本次请求（模型没回显 requestId），请自行核对'
+
+      var merged = multi
+        ? Proof.mergeChunkReports(chunkResults, chunks)
+        : { items: chunkResults[0].items, matchedAll: chunkResults[0].matched !== false, failedChunks: [], errors: [] }
+
+      st.items = Proof.sortItems(merged.items)
+      st.failedChunks = merged.failedChunks
+      st.matched = merged.matchedAll
+      if (multi && st.failedChunks.length) {
+        var idxs = st.failedChunks.map(function (f) { return f.index + 1 }).join('、')
+        st.noteExtra = '第 ' + idxs + ' 片未取得可信结果（共 ' + chunks.length + ' 片），可整篇重跑补齐'
+      } else {
+        st.noteExtra = (multi || st.matched) ? '' : '未能确认这条回复属于本次请求（模型没回显 requestId），请自行核对'
+      }
       paint()
       setStatus(statusSummary())
+      // 取消（abort）会在上面的 await 处直接抛进 catch，走不到这里 ⇒ 半成品天然不会入库/展示，与「取消=无结果」一致。
       saveCache() // ⑥ 持久化：切文档/重启后能恢复（模型跑一次要 1~2 分钟，别浪费）
-      if (st.items.length) say('校对完成：' + st.items.length + ' 条建议（点「应用」才改正文）')
-      else say('校对完成：没有发现需要修改的地方')
+      if (st.failedChunks.length) {
+        say('校对完成（部分成功）：' + st.items.length + ' 条建议；' + st.failedChunks.length + ' 片失败，可整篇重跑补齐', true)
+      } else if (st.items.length) {
+        say('校对完成：' + st.items.length + ' 条建议（点「应用」才改正文）')
+      } else {
+        say('校对完成：没有发现需要修改的地方')
+      }
     } catch (e) {
       if (isAbort(e)) { setStatus('已取消'); say('已取消校对', true) }
       else { setStatus('校对失败：' + msgOf(e)); say('校对失败：' + msgOf(e), true) }
@@ -660,8 +718,11 @@
   /** 结果摘要（成功拿到报告后 / 应用一条之后，用它更新状态行） */
   function statusSummary() {
     var sum = Proof.summarize(st.items)
-    if (!sum.total) return '没有发现错字 / 病句' + (st.noteExtra ? ' · ' + st.noteExtra : '')
-    return '共 ' + sum.total + ' 条建议' + (st.noteExtra ? ' · ' + st.noteExtra : '') + '（点「应用」才改正文）'
+    var chunkNote = (st.failedChunks && st.failedChunks.length)
+      ? ' · ' + st.failedChunks.length + ' 片失败（可整篇重跑补齐）'
+      : ''
+    if (!sum.total) return '没有发现错字 / 病句' + chunkNote + (st.noteExtra ? ' · ' + st.noteExtra : '')
+    return '共 ' + sum.total + ' 条建议' + chunkNote + (st.noteExtra ? ' · ' + st.noteExtra : '') + '（点「应用」才改正文）'
   }
 
   function setStatus(t) { if (els.status) els.status.textContent = t || '' }
@@ -732,6 +793,8 @@
     if (!nowCtx || nowCtx.relPath !== ctx.relPath) return
     st.items = Proof.sortItems(rv.items)
     st.matched = true
+    st.chunkTotal = 0
+    st.failedChunks = []
     st.noteExtra = rv.missing
       ? ('正文改动后 ' + rv.missing + ' 条已定位不到（已标出）')
       : (rv.docChanged ? '正文有改动，建议已按当前正文重新定位' : '')
@@ -747,6 +810,8 @@
     st.matched = false
     st.noteExtra = ''
     st.requestId = ''
+    st.chunkTotal = 0
+    st.failedChunks = []
     clearHighlights()
     if (els.list) els.list.textContent = ''
     if (els.count) els.count.textContent = ''
