@@ -546,11 +546,34 @@
     // 闸门必须在 writing.js init 的 getState 回调调 listDrafts 之前装好（脚本按序同步执行，
     // ipad.js 紧跟 sync-net.js，故这里同步安装即先于它）；探针随后异步跑。
     probeHostSession()
+    startSessionWatch()
     window.addEventListener('online', function () {
       // 回网后重新判定（离线时 hostSessionState 可能停在 null/false）
       if (!probeInFlight) probeHostSession()
     })
+    // 回前台补一刀：iOS 后台会节流定时器，切回时立即复核一次（成本仅一个 GET）。
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && !probeInFlight) probeHostSession()
+    })
     return true
+  }
+
+  // ── 会话探针复核（修复：探针原先只在安装/回网各跑一次）────────────────────────
+  // 若首次探针因桥未就绪/弱网超时而 fail-open（hostSessionState 停在 null），旧实现
+  // 再也不重试 ⇒ 永远不显示登录提示条，而清单请求持续被网关 302 ⇒ 写作端一直显示
+  // 「未同步（远端未知）」且用户无自救入口。现按 30s 周期复核：
+  //   · 未确认有会话（null/false）⇒ 每轮都探，尽早亮出登录条；
+  //   · 已确认（true）⇒ 每 10 轮（5 分钟）复核一次，防 cookie 过期后静默失效。
+  // 仅在页面可见时探（省电），探针自身有 9s 超时与 probeInFlight 去重。
+  var sessionWatchTimer = 0
+  var sessionWatchTick = 0
+  function startSessionWatch() {
+    if (sessionWatchTimer) return
+    sessionWatchTimer = setInterval(function () {
+      if (document.hidden || probeInFlight) return
+      sessionWatchTick += 1
+      if (hostSessionState !== true || sessionWatchTick % 10 === 0) probeHostSession()
+    }, 30000)
   }
 
   // ───────────────────── 4c. 壳侧发件箱补推（outbox drain）─────────────────────
