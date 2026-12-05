@@ -86,7 +86,8 @@ final class BridgeJSTests: XCTestCase {
             "trashDoc", "trashWork", "listTrash", "restoreTrash", "purgeTrash",
             "saveConfig", "writeDraft", "writeDraftSync", "readDraft", "clearDraft",
             "listPendingDrafts", "draftsUsage", "getLastSession", "proofSave", "proofLoad",
-            "syncBaseline", "syncBaselineSet", "appendPomodoro", "outboxList", "outboxRemove",
+            "syncBaseline", "syncBaselineSet", "syncPendingOps", "syncPendingOpsSet",
+            "appendPomodoro", "outboxList", "outboxRemove",
             "coachPinSave", "coachPinLoad", "coachChatSave", "coachChatLoad",
             "nativeOnline", "reportDirty", "onFlushRequest", "flushDone", "relaunch",
             "scheduleReminder", "cancelReminder", "getDeviceId", "hash12",
@@ -94,7 +95,7 @@ final class BridgeJSTests: XCTestCase {
             "onImportProgress", "notifyWriting",
             "createRoot", "listRoots", "switchRoot"
         ]
-        XCTAssertEqual(expected.count, 53)
+        XCTAssertEqual(expected.count, 55)
         for m in expected {
             XCTAssertTrue(BridgeJS.source().contains(m), "白名单缺少 \(m)")
         }

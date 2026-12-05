@@ -409,4 +409,25 @@ final class BridgeDispatcherTests: XCTestCase {
                             [["key": "k", "messages": [Any]()] as [String: Any]])["ok"] as? Bool, false)
         XCTAssertEqual(call("coachChatLoad", [""])["ok"] as? Bool, false)
     }
+
+    // MARK: - §8 离线待办队列（落盘）
+
+    func testSyncPendingOpsRoundTripAndBadArgs() {
+        // 缺文件宽容回空数组（与 PC 同口径）
+        let first = call("syncPendingOps")
+        XCTAssertEqual(first["ok"] as? Bool, true)
+        XCTAssertEqual((first["ops"] as? [Any])?.count, 0)
+        let ops: [[String: Any]] = [
+            ["op": "archive", "rel": "作品A/一章.md", "at": 1_790_000_000_000],
+            ["op": "purge", "rel": "作品A/二章.md", "at": 1_790_000_000_001],
+        ]
+        XCTAssertEqual(call("syncPendingOpsSet", [ops])["ok"] as? Bool, true)
+        let back = call("syncPendingOps")
+        XCTAssertEqual((back["ops"] as? [Any])?.count, 2)
+        // 空数组 = 清空；坏参（非数组 / 缺参）回 BadRequest
+        XCTAssertEqual(call("syncPendingOpsSet", [[] as [Any]])["ok"] as? Bool, true)
+        XCTAssertEqual((call("syncPendingOps")["ops"] as? [Any])?.count, 0)
+        XCTAssertEqual(call("syncPendingOpsSet", ["not-an-array"])["ok"] as? Bool, false)
+        XCTAssertEqual(call("syncPendingOpsSet")["ok"] as? Bool, false)
+    }
 }

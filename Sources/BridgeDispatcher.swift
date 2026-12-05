@@ -162,6 +162,11 @@ final class BridgeDispatcher {
                 return appData.readBaseline()
             case "syncBaselineSet":
                 return appData.writeBaseline(args.isEmpty ? [:] : asMap(args[0]))
+            // §8 离线待办队列：参数天然是数组（非 map），不走 asMap；空参按坏参回 BadRequest。
+            case "syncPendingOps":
+                return appData.readPendingOps()
+            case "syncPendingOpsSet":
+                return appData.writePendingOps(args.isEmpty ? nil : args[0])
             case "coachPinSave":
                 return appData.coachPinSave(root: try currentRootPath(),
                                             payload: args.isEmpty ? [:] : asMap(args[0]))

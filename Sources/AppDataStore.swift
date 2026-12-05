@@ -580,6 +580,38 @@ final class AppDataStore {
         }
     }
 
+    // §8 离线待办队列（与 PC main.js wc:sync-pending-ops* 同口径）：**只做 IO、不做逻辑**——
+    // 归并/去重/重放全在渲染层（writing.js drainSyncPendingOps），这里只整体读写
+    // `sync/pending-ops.json`。缺文件/坏 JSON 宽容回空数组（同 PC readSyncPendingOps），
+    // 绝不让渲染层报错；补上后 iPad 的待推远端动作跨重启不再丢。
+    func readPendingOps() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let f = dataDir.appendingPathComponent("sync").appendingPathComponent("pending-ops.json")
+        var ops: [Any] = []
+        if let text = try? readText(f), let p = try? jsonParse(text), let arr = p as? [Any] {
+            ops = arr
+        }
+        return ["ok": true, "ops": ops]
+    }
+
+    func writePendingOps(_ raw: Any?) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ops = raw as? [Any] else {
+            return fail("BadRequest: pending-ops 必须是数组")
+        }
+        let f = dataDir.appendingPathComponent("sync").appendingPathComponent("pending-ops.json")
+        do {
+            try mkdirs(f.deletingLastPathComponent())
+            let bytes = Data(try jsonStringify(ops).utf8)
+            try atomicWrite(f, bytes)
+            return ["ok": true, "bytes": Int64(bytes.count)]
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
     func writeLastSession(_ rec: [String: Any]) -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }

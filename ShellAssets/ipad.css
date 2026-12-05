@@ -31,10 +31,16 @@
 /* ①c 能力裁剪（设置弹层「远程」区）：iPad 的网关地址 = 壳 origin，保存即重建生效
    （App.swift 的 onGatewaySaved 钩子；顶部原生条已移除，这里是唯一配置入口）。
    「入口 / 回环端口 / 重启客户端」三行与 Funnel/tailnet 说明文字全是 PC 回环反代概念，
-   在本端无意义且误导 ⇒ 裁掉，只留「网关地址」一行；「重启生效」角标同样不再成立。 */
+   在本端无意义且误导 ⇒ 裁掉，只留「网关地址」一行；「重启生效」角标同样不再成立。
+   mTLS 证书三行（设备证书 / 私钥 / 服务器证书）同裁：iPad 网络栈不走客户端证书，
+   pickCertFile 也不在桥白名单 ⇒「选取…」是死按钮（点击即 TypeError），手输路径
+   原生 saveConfig 的 remote 只收 mode/gateway/port，根本不落盘。 */
 .s-row:has(> #s-remote-mode),
 .s-row:has(> #s-port),
 .s-row:has(> #s-restart),
+.s-row:has(> #s-cert-pick),
+.s-row:has(> #s-key-pick),
+.s-row:has(> #s-ca-pick),
 #s-remote-note,
 #s-remote-eff,
 .s-group:has(#s-gateway) .s-group-title .s-tag {
