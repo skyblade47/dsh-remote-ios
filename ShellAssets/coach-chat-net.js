@@ -57,6 +57,29 @@
   var lastTurn = 0           // 已收帧最大 turn 号（重连后用于判断是否新一轮；服务端 fanout 透传 turn）
   var pinToken = 0           // 固定 pane 重载自增令牌（防旧异步覆盖新结果）
 
+  // ③ 会话保活（2026-11-28）：教练对话按文档隔离 + IDB 持久化。
+  //   currentKey —— 当前消息归属键 'root|relPath'，''=尚未绑定任何文档；
+  //   currentRel —— 当前 relPath（hydrate/落盘/重连锚定用）；
+  //   hydrateToken —— 切入文档异步 hydrate 的自增令牌（快速连切 A→B→C 时只有最后一次生效）。
+  var currentKey = ''
+  var currentRel = ''
+  var hydrateToken = 0
+
+  function cacheCore() { return window.WCSessionCache || null }
+  function cacheIDB() { return window.WCSessionIDB || null }
+  function currentRoot() {
+    var b = proofBridge() || sendBridge()
+    var ctx = b && b.context ? b.context() : null
+    return ctx && ctx.root ? String(ctx.root) : ''
+  }
+  /** 依据两桥 context 现算归属键；无当前文档 ⇒ ''。 */
+  function resolveKey() {
+    var rel = currentRelPath()
+    if (!rel) return ''
+    var C = cacheCore()
+    return C ? C.buildKey(currentRoot(), rel) : ''
+  }
+
   function storage() { return window.wcStorage || null }
   function proofBridge() { return window.__wcProofBridge || null }
   function sendBridge() { return window.__wcSendBridge || null }
@@ -353,6 +376,68 @@
     })
   }
 
+  // ── ③ 会话保活：切出落盘 / 切入 hydrate（全部 fail-soft，不影响既有 SSE 路径）──────────
+  /** 把当前文档的收口消息落 IDB；无归属键/无有效消息/模块缺失时安全跳过。 */
+  function persistCurrent() {
+    var C = cacheCore()
+    var IDB = cacheIDB()
+    if (!C || !IDB || !currentRel) return Promise.resolve()
+    var env = C.makeCoachEnvelope({
+      root: currentRoot(), relPath: currentRel,
+      messages: state.messages, sessionId: state.sessionId, lastTurn: lastTurn,
+    })
+    if (!env) return Promise.resolve() // normalize 后没有可持久化的收口消息
+    return IDB.putCoach(env).catch(function () {})
+  }
+
+  /**
+   * 切入文档：先断开旧流（不 teardown 消息），把当前运行态收口落盘给旧文档，
+   * 再 hydrate 新文档的缓存消息，最后按新会话重连。token 守卫保证快速连切只认最后一次。
+   */
+  function hydrateFor(key, rel) {
+    var myToken = ++hydrateToken
+    var C = cacheCore()
+    var IDB = cacheIDB()
+    currentKey = key
+    currentRel = rel
+    // 断开旧文档的流（保留 DOM 与 state，消息替换在下面同步完成）。
+    closed = true
+    clearTimers()
+    teardownReader()
+    if (!C || !IDB || !key) {
+      // 缓存模块缺失：维持历史行为（消息全局单例不清空），仅按新文档重连。
+      state = Object.assign({}, state, { status: 'idle', fails: 0, pendingMs: 0, lastError: '' })
+      if (chatEl) render()
+      closed = false
+      if (chatEl && !chatEl.hidden && !abortCtl && !reconnectTimer) connect()
+      return
+    }
+    IDB.getCoach(key).then(function (env) {
+      if (myToken !== hydrateToken || currentKey !== key) return // 已切到更晚的文档
+      if (env && C.isValidCoachEnvelope(env) && Array.isArray(env.messages)) {
+        // 用缓存消息整体替换运行态：保留 sessionId/lastTurn 作为重连锚点，连接态收敛回 idle。
+        state = {
+          status: 'idle',
+          messages: env.messages,
+          sessionId: env.sessionId || '',
+          fails: 0, pendingMs: 0, lastError: '',
+        }
+        lastTurn = typeof env.lastTurn === 'number' ? env.lastTurn : 0
+      } else {
+        // 新文档无缓存：从空消息起步（但保留可能已回填的 sessionId）。
+        state = Object.assign({}, state, { messages: [], status: 'idle', fails: 0, pendingMs: 0, lastError: '' })
+      }
+      if (chatEl) render()
+      // 按新文档会话重连（仅当悬浮框开着；关闭态不主动建连）。
+      closed = false
+      if (chatEl && !chatEl.hidden && !abortCtl && !reconnectTimer) connect()
+    }).catch(function () {
+      if (myToken !== hydrateToken) return
+      closed = false
+      if (chatEl && !chatEl.hidden && !abortCtl && !reconnectTimer) connect()
+    })
+  }
+
   // ── 流式订阅（fetch + getReader + SSE parser）────────────────────────────────
   function connect() {
     if (!Core || !parser) { say('对话核心模块未加载', true); return }
@@ -569,13 +654,21 @@
     teardownReader()
     if (chatEl) chatEl.hidden = true
     // 注意：只断开 SSE，不结束内核会话；重开可继续（冷启动不回放历史，仅续收之后的新帧）。
+    // ③ 收起即把当前文档对话落盘，保证强杀/重启也能恢复（fail-soft，不 await 不阻塞关闭）。
+    persistCurrent()
   }
 
-  // 文档切换：重置固定 pane 上下文（消息与会话保留——同文档回来仍在；pane 按新文档重载）。
+  // 文档切换：③ 切出文档先把旧消息落盘，再 hydrate 新文档的隔离对话；固定 pane 照常重载。
   function onDocChanged() {
-    lastTurn = 0
-    pinToken++
-    reloadPins()
+    var newKey = resolveKey()
+    var newRel = currentRelPath()
+    // 先落盘当前文档（currentRel/currentKey 仍是旧文档），再切换归属并 hydrate。
+    persistCurrent().then(function () {
+      lastTurn = 0
+      pinToken++
+      reloadPins()
+      hydrateFor(newKey, newRel)
+    })
   }
 
   // ── 对外入口 ────────────────────────────────────────────────────────────────
@@ -597,7 +690,25 @@
     if (!Array.isArray(items) || !items.length) return
     // 非当前会话的结果不串流（两者都有值且不一致才拦；任一缺失则放行，兼容仅按 sessionId 订阅的场景）。
     if (requestId && currentRequestId && String(requestId) !== String(currentRequestId)) return
+    // ③ 会话保活：重开/重连后 requestId 守卫可能失效，同一份 relay-result 会重复回调。
+    //   按 item.id（缺 id 用 ruleId+suggestion 兜底签名）对「最后一张建议卡」去重，避免重复卡片。
+    function itemKey(it) {
+      if (it && it.id) return String(it.id)
+      return 'sig:' + ((it && (it.ruleId || it.title)) || '') + '|' + ((it && (it.suggestion || it.replacement)) || '')
+    }
+    var incomingKeys = items.map(itemKey)
+    for (var i = state.messages.length - 1; i >= 0; i--) {
+      var card = state.messages[i]
+      if (card.kind !== 'suggestions') continue
+      var existing = (card.items || []).map(itemKey)
+      var allSeen = incomingKeys.every(function (k) { return existing.indexOf(k) >= 0 })
+      if (allSeen) return // 整张卡的建议都已在最后一张卡里 ⇒ 判定为重复回调，丢弃
+      break // 只比对最后一张建议卡，更早的历史卡不参与
+    }
+    // 这里只做去重，不过滤字段（收口过滤在 persistCurrent→makeCoachEnvelope 内统一做）。
     dispatch({ type: 'SUGGESTIONS', items: items })
+    // 新卡片进来后顺手落盘（fail-soft），保证强杀也不丢刚到的建议。
+    persistCurrent()
   }
   // writing.js 进「固定」tab 时按当前文档重载固定内容（boardSwitchTab 调用，缺失安全）。
   window.__wcCoachChatReloadPins = function () { try { reloadPins() } catch (e) { /* 不影响右栏 */ } }

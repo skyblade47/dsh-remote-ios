@@ -3496,6 +3496,8 @@
       docName: state.current.name,
       workName: state.current.work,
       relPath: state.current.relPath,
+      // 会话保活：教练对话按 root|relPath 归属，补 root（旧消费者忽略多余字段，零影响）。
+      root: state.root || '',
     }
   }
 
@@ -4607,7 +4609,13 @@
   function proofReset() { if (window.__wcProofReset) window.__wcProofReset() }
 
   /** relay 回程（方案 C）：同口径让创作教练等待/建议作废——换上下文后绝不能对着错文档等结果或应用建议 */
-  function coachReset() { if (window.__wcCoachReset) window.__wcCoachReset() }
+  function coachReset() {
+    if (window.__wcCoachReset) window.__wcCoachReset()
+    // 悬浮流式对话：换文档后按新文档重载（消息/会话按文档隔离；缺失安全）。
+    if (window.__wcCoachChatOnDocChanged) {
+      try { window.__wcCoachChatOnDocChanged() } catch (e) { /* 对话模块未加载不影响主路径 */ }
+    }
+  }
 
   window.__wcProofBridge = {
     context: currentDocContext,
@@ -4734,7 +4742,7 @@
   }
 
   function boardSwitchTab(name) {
-    if (['notes', 'todos', 'proof', 'preview'].indexOf(name) < 0) return
+    if (['notes', 'todos', 'proof', 'coach-pins', 'preview'].indexOf(name) < 0) return
     state.board.activeTab = name
     els.boardTabs.forEach(function (b) { b.setAttribute('aria-selected', b.classList.toggle('is-active', b.dataset.boardTab === name)) })
     Array.prototype.forEach.call(els.boardPanes, function (p) {
@@ -4746,6 +4754,10 @@
     syncViewSeg()
     if (name === 'proof') syncProofSubseg()
     boardBadgeRefresh()
+    // 进「固定」tab 才按当前文档重载固定的教练回复（数据在 Documents，由 coach-chat-net 渲染）。
+    if (name === 'coach-pins' && window.__wcCoachChatReloadPins) {
+      try { window.__wcCoachChatReloadPins() } catch (e) { /* 固定模块缺失不影响右栏 */ }
+    }
   }
 
   /** 无当前文档 ⇒ 笔记/待办禁用（预览不绑文档，始终可用） */

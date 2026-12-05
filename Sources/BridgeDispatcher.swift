@@ -162,6 +162,16 @@ final class BridgeDispatcher {
                 return appData.readBaseline()
             case "syncBaselineSet":
                 return appData.writeBaseline(args.isEmpty ? [:] : asMap(args[0]))
+            case "coachPinSave":
+                return appData.coachPinSave(root: try currentRootPath(),
+                                            payload: args.isEmpty ? [:] : asMap(args[0]))
+            case "coachPinLoad":
+                return appData.coachPinLoad(root: try currentRootPath(), relPath: str(args, 0))
+            // 教练对话按文档隔离：key = root|relPath 已由渲染层算好，天然不依赖当前 root。
+            case "coachChatSave":
+                return appData.coachChatSave(args.isEmpty ? [:] : asMap(args[0]))
+            case "coachChatLoad":
+                return appData.coachChatLoad(str(args, 0))
             case "appendPomodoro":
                 return try appendPomodoro(args.isEmpty ? nil : args[0])
             case "outboxList":

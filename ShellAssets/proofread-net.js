@@ -588,8 +588,9 @@
     if (!st.items.length) return
     for (var i = 0; i < st.items.length; i++) {
       ;(function (it) {
+        var collapsed = it.failed ? '' : ' is-collapsed' // 失败条默认展开，错误必须直接可见
         var row = document.createElement('div')
-        row.className = 'w-proof-item' + (it.failed ? ' is-failed' : '') + (st.activeId === it.id ? ' is-active' : '')
+        row.className = 'w-proof-item' + (it.failed ? ' is-failed' : '') + (st.activeId === it.id ? ' is-active' : '') + collapsed
         row.setAttribute('data-id', it.id)
 
         var head = document.createElement('div')
@@ -599,7 +600,7 @@
         sev.textContent = SEV_LABEL[Proof.normSeverity(it.severity)] || '建议'
         head.appendChild(sev)
         var body = document.createElement('span')
-        body.className = 'w-proof-diff'
+        body.className = 'w-proof-diff w-proof-card-title'
         var orig = document.createElement('span')
         orig.className = 'w-proof-orig'
         orig.textContent = it.original
@@ -611,6 +612,14 @@
         sug.textContent = it.suggestion === '' ? '（删除）' : it.suggestion
         body.appendChild(orig); body.appendChild(arrow); body.appendChild(sug)
         head.appendChild(body)
+        var idx = document.createElement('span')
+        idx.className = 'w-proof-card-idx'
+        idx.textContent = (i + 1) + '/' + st.items.length
+        head.appendChild(idx)
+        var caret = document.createElement('span')
+        caret.className = 'w-proof-card-caret'
+        caret.textContent = '▶'
+        head.appendChild(caret)
         row.appendChild(head)
 
         if (it.reason) {
@@ -646,6 +655,7 @@
           var act = e.target && e.target.getAttribute && e.target.getAttribute('data-act')
           if (act === 'apply') { e.stopPropagation(); applyItem(it.id); return }
           if (act === 'skip') { e.stopPropagation(); dropItem(it.id); saveCache(); paint(); return }
+          row.classList.toggle('is-collapsed')
           focusItem(it)
         })
         els.list.appendChild(row)

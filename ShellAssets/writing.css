@@ -1750,3 +1750,51 @@
   background: var(--dsw-alias-brand-primary);
   color: var(--dsw-alias-label-primary-foreground);
 }
+
+/* ── F5–F8 创作教练建议机检徽标（对话职责细分 §7）：三态 + 已撤回，全部 dsw token ── */
+/* 与 .w-proof-sev 同尺寸语言（小圆角标签），但用独立 class，避免和严重级别配色耦合 */
+#page-writing .w-proof-state {
+  flex: 0 0 auto; padding: 0 6px; border-radius: 6px; line-height: 16px;
+  font-size: 12px; white-space: nowrap;
+}
+/* 采纳：成功色（同 .w-save.state-saved 的 success token） */
+#page-writing .w-proof-state.is-adopted {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+/* 变相采纳：警示色（用户用自己的方式改了，值得注意但非错误） */
+#page-writing .w-proof-state.is-partial {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 14%, transparent);
+  color: var(--dsw-alias-state-warn-label);
+}
+/* 未动：信息蓝（同 .w-proof-sev.is-nice 的 info token） */
+#page-writing .w-proof-state.is-untouched {
+  background: color-mix(in srgb, var(--dsw-alias-button-info-fill) 12%, transparent);
+  color: var(--dsw-alias-button-info-fill);
+}
+/* 已撤回（F8 连 3 轮未动）：弱化虚边标签 —— 只标记不删数据，按钮仍可手动点 */
+#page-writing .w-proof-state.is-withdrawn {
+  padding: 0 5px; border: .5px dashed var(--dsw-alias-border-l4);
+  background: transparent; color: var(--dsw-alias-label-tertiary);
+}
+
+/* 右栏「固定」pane（coach-pins） */
+#w-board-coach-pins { display: flex; flex-direction: column; gap: 8px; padding: 4px 2px; }
+#w-board-coach-pins .wc-pins-empty {
+  padding: 18px 12px; font: var(--dsw-font-xxs-12); line-height: 1.7;
+  color: var(--dsw-alias-label-tertiary); text-align: center;
+}
+#w-board-coach-pins .wc-pins-item {
+  padding: 9px 11px; border-radius: 8px;
+  border: .5px solid var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-bg-base);
+  display: flex; flex-direction: column; gap: 5px;
+}
+#w-board-coach-pins .wc-pins-text {
+  font: var(--dsw-font-xxs-12); line-height: 1.7;
+  color: var(--dsw-alias-label-primary);
+  white-space: pre-wrap; word-break: break-word;
+}
+#w-board-coach-pins .wc-pins-meta {
+  font-size: 11px; color: var(--dsw-alias-label-tertiary);
+}

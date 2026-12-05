@@ -41,7 +41,10 @@
   // ── 常量（一处可改）──────────────────────────────────────────────────────
   var LOG_FILE = '发送记录.md'              // 本地发送记录（工作区根下的 md）
   var RELAY_PATH = '/taskkit/api/relay'     // 服务端通用中转口（客户端不持有会话 id）
+  // 回程台账查询口：**只用于「投递结果不确定」时的送达核验**（超时/断连/500 时消息可能已入队）
+  var RESULT_PATH = '/taskkit/api/relay-result'
   var SEND_TIMEOUT_MS = 30000               // D-1a：投递超时（超时按"网络失败"走剪贴板回退）
+  var VERIFY_TIMEOUT_MS = 6000              // 送达核验的总超时（核验本身失败 ⇒ unknown，按原失败流程走）
   // ⑩ C5（形态 B）落盘路由 —— 2026-09-29 起客户端写的是**与 `写作训练/` 平级的 `客户端区/`**
   //   （agent 不自动看见）。同源（壳页与 [DSH] iframe 都在 `http://127.0.0.1:<port>` 上，main.js
   //   反代到网关）⇒ Cookie 自动带。请求里的 `relPath` **相对 `客户端区/`**，不带前缀。
@@ -192,7 +195,6 @@
    */
   async function deliver(text, signal, requestId, permission) {
     // P3：仅当带合法显式身份时附加结构化 permission；否则不带该键，服务端按自由文本 triage 分诊。
-    // 合法性依赖 coach-role.js（window.WCCoachRole，与浮动工具条一并移植）；未加载时一律不透传。
     var payload = { text: text, requestId: requestId, timeZone: ianaZone() }
     if (permission && window.WCCoachRole &&
       window.WCCoachRole.ROLES.concat(['proofread']).indexOf(permission) >= 0) {
@@ -212,6 +214,43 @@
     if (e.name === 'AbortError') return true
     if (e.code === 20) return true               // DOMException.ABORT_ERR
     return /aborted|abort/i.test(String(e.message || ''))
+  }
+
+  /**
+   * 投递结果核验（2026-11-16，修「已发出却报投递失败」）：
+   * 服务端 relay 是「先入队、后回包」（agent.send 之后才 send(200)），所以客户端拿到超时/断连/500
+   * 并不等于没送达——消息往往已经进了会话。用发前生成的 requestId 查回程台账即可判定。
+   * 🔴 只核验、**绝不重投**：服务端 relay 对 requestId 没有幂等去重，重投会真的发第二遍。
+   * @returns {Promise<'delivered'|'absent'|'unknown'>} unknown = 核验本身失败（调用方按原失败流程走）
+   */
+  async function verifyDelivered(requestId) {
+    if (!requestId) return 'unknown'
+    var ctl = new AbortController()
+    var timer = setTimeout(function () { try { ctl.abort() } catch (e) { /* 已结束则忽略 */ } }, VERIFY_TIMEOUT_MS)
+    try {
+      var r = await fetch(RESULT_PATH + '?requestId=' + encodeURIComponent(requestId), { signal: ctl.signal })
+      if (r.status === 404) return 'absent'      // 台账明确没有 ⇒ 真的没送达
+      if (!r.ok) return 'unknown'
+      var rb = await readBody(r)
+      return (rb && rb.json && rb.json.item) ? 'delivered' : 'absent'
+    } catch (e) {
+      return 'unknown'
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** 核验为「已送达」时的收尾：与投递成功同待遇（关窗、记账、按开关启动回程轮询）。 */
+  function declareDelivered(when, requestId, extraNote) {
+    els.progress.textContent = ''
+    say('已发送 ' + when.slice(11) + (extraNote || ''))
+    if (els.box) els.box.hidden = true
+    pending = null
+    var b2 = bridge()
+    if (requestId && b2 && b2.waitResult && b2.waitResult() && b2.coachResult) b2.coachResult(requestId)
+    if (requestId && window.__wcCoachChatSetRequest) {
+      try { window.__wcCoachChatSetRequest(requestId) } catch (e) { /* 不影响发送主路径 */ }
+    }
   }
 
   // ── ② 记账（本地工作区 发送记录.md，逐条追加）───────────────────────────
@@ -430,16 +469,20 @@
     els.close.disabled = false
   }
 
-  /** 失败收尾：完整消息复制到剪贴板 + 记账 + 用户提示（B-6/B-8 已定的 UX；超时也走这条） */
+  /**
+   * 无法确认送达时的收尾：完整消息复制到剪贴板 + 记账 + 用户提示。
+   * 🔴 文案刻意**不断言「没发出去」**：relay 先入队后回包，回程失败时消息往往已经送达；
+   *   提示先到对话界面确认，避免用户照着旧文案再粘贴一次造成重复发送。
+   */
   async function failToClipboard(when, ctx, intent, scopeLabel, message, msg) {
     var copied = await copyToClipboard(msg)
     appendLog(logLine(when, ctx.docName, intent, scopeLabel,
-      '投递失败（' + message + '）· ' + (copied ? '已复制到剪贴板' : '复制失败')))
+      '结果未知（' + message + '）· ' + (copied ? '已复制到剪贴板' : '复制失败')))
     els.progress.textContent = ''
-    els.note.textContent = message + (copied
-      ? '。完整消息已复制到剪贴板，请到 [DSH] 页找到「任务中心」会话手动粘贴。'
-      : '。复制失败，请到 [DSH] 页手动粘贴。')
-    say('投递失败' + (copied ? '，消息已复制到剪贴板' : '') + '（到 [DSH] 页手动粘贴）', true)
+    els.note.textContent = '投递结果未知（' + message + '）' + (copied
+      ? '。消息可能已到达任务中心（服务端先入队、后回包）：请先到 [DSH] 页确认是否已收到；确认没收到，再用剪贴板里的内容手动粘贴，避免重复发送。'
+      : '。请先到 [DSH] 页确认是否已收到，避免重复发送。')
+    say('投递结果未知（可能已送达，请先到 [DSH] 页确认）' + (copied ? '，消息已复制到剪贴板' : ''), true)
   }
 
   // ── ⑩ C5（形态 B）：落盘到远端工作区 与 需要用户拍板的一行 ──────────────────
@@ -723,6 +766,9 @@
 
     var ctx = pending.ctx
     var scope = pending.scope
+    // 普通弹窗发送不带身份（浮动工具条的显式身份走独立的 __wcSendDirectRelay 直发入口）；
+    // 这里恒 null ⇒ deliver 不带 permission 字段，服务端按 triage 交任务中心澄清分诊。
+    var permission = null
     var body = scope === 'selection' ? pending.selected : (pending.text || '')
     var n = Send.countChars(body)
     // 🔴 D-4：空白拒发（渲染层不弹窗 + 这里再兜一道，防"约 0 字"空壳消息）
@@ -742,6 +788,7 @@
     var b = bridge()
     var ctl = new AbortController()
     var timedOut = false
+    var deliveryStarted = false   // 已进入 deliver 阶段（只有这时才值得做送达核验；本地错误不可能已送达）
     inflight = ctl
     var timer = setTimeout(function () {
       timedOut = true
@@ -797,7 +844,8 @@
 
       // ④ 投递（带超时/可取消信号）
       els.progress.textContent = '投递中…（最长 ' + (SEND_TIMEOUT_MS / 1000) + ' 秒）'
-      var d = await deliver(msg, ctl.signal, reqId)
+      deliveryStarted = true
+      var d = await deliver(msg, ctl.signal, reqId, permission)
       var when = stamp()
       if (d.ok) {
         els.progress.textContent = ''
@@ -808,9 +856,14 @@
         // relay 回程（方案 C）：仅当用户开着「发送后等待创作教练建议」（默认开）才启动轮询；
         // 关着 / 桥没有 coachResult（旧 writing.js）⇒ 行为与本阶段之前完全一致。
         if (d.requestId && b && b.waitResult && b.waitResult() && b.coachResult) b.coachResult(d.requestId)
+        // 悬浮流式对话：无论是否等轮询，都回填 requestId 作为首轮会话锚点（对话模块缺失时空操作）。
+        if (d.requestId && window.__wcCoachChatSetRequest) {
+          try { window.__wcCoachChatSetRequest(d.requestId) } catch (e) { /* 不影响发送主路径 */ }
+        }
       } else {
         // 三个配置类错误（MISSING/ARCHIVED/UNREACHABLE）⇒ 只弹提示、记账，**不复制剪贴板**；
-        // 其余（含 HTTP_* / 网络失败）⇒ 完整消息复制到剪贴板 + 提示手动粘贴。
+        // 其余（含 HTTP_* / 网络失败）⇒ 先用 requestId 核验是否已送达（relay 先入队后回包）：
+        //   核验到 ⇒ 按成功收尾；核验不到 / 核验本身失败 ⇒ 中性提示「结果未知」+ 复制剪贴板。
         var cfgMsg = relayMessage(d.code)
         if (cfgMsg) {
           els.progress.textContent = ''
@@ -818,17 +871,30 @@
           say(cfgMsg, true)
           appendLog(logLine(when, ctx.docName, intent, scopeLabel, '未发送（' + cfgMsg + '）'))
         } else {
-          await failToClipboard(when, ctx, intent, scopeLabel, d.message, msg)
+          var verdict = await verifyDelivered(reqId)
+          if (verdict === 'delivered') {
+            declareDelivered(when, reqId, '（回执异常，已核验送达）')
+            appendLog(logLine(when, ctx.docName, intent, scopeLabel, '已送达任务中心（回执异常核验）'))
+          } else {
+            await failToClipboard(when, ctx, intent, scopeLabel,
+              String(d.message || '').replace(/^投递失败/, '回包异常'), msg)
+          }
         }
       }
     } catch (e) {
       var when2 = stamp()
       if (isAbort(e)) {
         // D-1a / D-1b：超时 或 用户取消。
-        // ⚠️ **本地中止 ≠ 服务器没收到**（请求可能已进网关）⇒ 记账如实写，不谎称"没发出去"。
+        // ⚠️ **本地中止 ≠ 服务器没收到**（请求可能已进网关）⇒ 超时后先按 requestId 核验台账再定论。
         if (timedOut) {
-          await failToClipboard(when2, ctx, intent, scopeLabel,
-            '投递超时（' + (SEND_TIMEOUT_MS / 1000) + ' 秒）', msg)
+          var vt = await verifyDelivered(reqId)
+          if (vt === 'delivered') {
+            declareDelivered(when2, reqId, '（超时回执，已核验送达）')
+            appendLog(logLine(when2, ctx.docName, intent, scopeLabel, '已送达任务中心（超时核验）'))
+          } else {
+            await failToClipboard(when2, ctx, intent, scopeLabel,
+              (SEND_TIMEOUT_MS / 1000) + ' 秒内未收到回执', msg)
+          }
         } else {
           els.progress.textContent = ''
           els.note.textContent = '已取消投递'
@@ -856,6 +922,15 @@
         }
       } else {
         var m = (e && e.message) || String(e)
+        // 网络层异常（fetch 抛错 / 回程断连）时请求可能已入队 ⇒ 先核验；本地错误（落盘/组装消息）不核验。
+        if (deliveryStarted) {
+          var vn = await verifyDelivered(reqId)
+          if (vn === 'delivered') {
+            declareDelivered(when2, reqId, '（回执中断，已核验送达）')
+            appendLog(logLine(when2, ctx.docName, intent, scopeLabel, '已送达任务中心（回执中断核验）'))
+            return
+          }
+        }
         els.note.textContent = m
         els.progress.textContent = ''
         say('发送中止：' + m, true)
@@ -926,17 +1001,17 @@
   else init()
 
   /**
-   * 浮动 AI 工具条（coach-toolbar-net.js）专用直发入口（2026-11-18 自 PC 移植）：
+   * 浮动 AI 工具条（coach-toolbar-net.js）专用直发入口（2026-11-13 用户拍板）：
    * 在浮动条内点按钮即经**同一条 relay 管道**发出，不弹独立发送确认窗。
    *
    * 与弹窗发送共用同一套底层：uuid 造 requestId → deliver(POST /taskkit/api/relay) →
    * 服务端台账/轮询 → bridge.coachResult 回程，不另起投递通道。区别只在：
    *   · 消息文案已由 coach-toolbar.buildActionMessage 组好（含首行【身份】权限卡 + 选中段），
    *     这里整条直投，不再走 saveDraft/buildMessage/弹窗 DOM；
-   *   · 不做远端落盘（工具条本就只针对选中段内联场景）。
+   *   · 不做远端落盘形态 B（工具条本就只针对选中段内联场景）。
    *
    * 红线：本函数只负责把用户显式点击产生的诉求「发出去」，**绝不自动改正文**；
-   *   结果只回显进 coach 面板（bridge.coachResult），写回正文只能由用户手动操作。
+   *   结果只回显进 coach 面板（bridge.coachResult），写回正文只能由用户手动点「应用」。
    *
    * @param {string} text 已组好的完整消息（权限卡 + 选中段/问题）
    * @param {string} [permission] 显式身份；合法才透传，否则服务端按 triage 分诊

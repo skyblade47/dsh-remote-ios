@@ -358,4 +358,55 @@ final class BridgeDispatcherTests: XCTestCase {
         XCTAssertEqual(r["ok"] as? Bool, false)
         XCTAssertFalse((r["error"] as? String ?? "").isEmpty)
     }
+
+    // MARK: - 创作教练：固定到记录板（按文档隔离）
+
+    func testCoachPinSaveAndLoadRoundTrip() {
+        let save = call("coachPinSave",
+                        [["relPath": "作品A/第一章.md", "text": "固定一条", "role": "assistant"] as [String: Any]])
+        XCTAssertEqual(save["ok"] as? Bool, true)
+        XCTAssertEqual(save["count"] as? Int64, 1)
+        // 另一篇文档读不到这条
+        let other = call("coachPinLoad", ["作品A/第二章.md"])
+        XCTAssertEqual((other["pins"] as? [Any])?.count, 0)
+        let load = call("coachPinLoad", ["作品A/第一章.md"])
+        XCTAssertEqual(load["ok"] as? Bool, true)
+        let pins = load["pins"] as? [[String: Any]]
+        XCTAssertEqual(pins?.count, 1)
+        XCTAssertEqual(pins?.first?["text"] as? String, "固定一条")
+    }
+
+    func testCoachPinRejectsBadPayload() {
+        XCTAssertEqual(call("coachPinSave", [["text": "x"] as [String: Any]])["ok"] as? Bool, false)
+        XCTAssertEqual(call("coachPinSave",
+                            [["relPath": "a.md", "text": "   "] as [String: Any]])["ok"] as? Bool, false)
+        XCTAssertEqual(call("coachPinLoad", [""])["ok"] as? Bool, false)
+    }
+
+    // MARK: - 创作教练：对话按文档持久化
+
+    func testCoachChatSaveAndLoadRoundTrip() {
+        let env: [String: Any] = [
+            "schema": 1,
+            "key": "root|作品A/第一章.md",
+            "relPath": "作品A/第一章.md",
+            "messages": [["role": "assistant", "kind": "text", "text": "你好", "streaming": false]],
+            "updatedAt": 1_790_000_000_000,
+        ]
+        XCTAssertEqual(call("coachChatSave", [env])["ok"] as? Bool, true)
+        let load = call("coachChatLoad", ["root|作品A/第一章.md"])
+        let saved = load["envelope"] as? [String: Any]
+        XCTAssertEqual((saved?["messages"] as? [Any])?.count, 1)
+        // 别的文档没有缓存 ⇒ NSNull，不报错
+        let none = call("coachChatLoad", ["root|作品A/第二章.md"])
+        XCTAssertEqual(none["ok"] as? Bool, true)
+        XCTAssertTrue(none["envelope"] is NSNull)
+    }
+
+    func testCoachChatRejectsBadPayload() {
+        XCTAssertEqual(call("coachChatSave", [[String: Any]()])["ok"] as? Bool, false)
+        XCTAssertEqual(call("coachChatSave",
+                            [["key": "k", "messages": [Any]()] as [String: Any]])["ok"] as? Bool, false)
+        XCTAssertEqual(call("coachChatLoad", [""])["ok"] as? Bool, false)
+    }
 }

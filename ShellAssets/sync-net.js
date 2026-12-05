@@ -17,12 +17,18 @@
 //    前端如实显示"远端未知"，**不会**误导成"远端没有这份"。
 // ============================================================================
 
-// UMD 壳（写法同 sync-core.js）：浏览器挂 window.WCSyncNet；Node（node --test）只导出
-// 纯函数 toBoardRemoteRel 供单测 —— 网络层函数依赖浏览器环境，不进 Node 导出。
+// UMD 壳（写法同 sync-core.js）：浏览器挂 window.WCSyncNet；Node（node --test）导出
+// toBoardRemoteRel 与 restoreDraft/purgeRecycled（fetch 打桩可测）；白板读写仍只在浏览器侧。
 ;(function (root, factory) {
   var mod = factory(root)
   if (typeof module === 'object' && module && module.exports) {
-    module.exports = { toBoardRemoteRel: mod.toBoardRemoteRel }
+    module.exports = {
+      toBoardRemoteRel: mod.toBoardRemoteRel,
+      restoreDraft: mod.restoreDraft,
+      purgeRecycled: mod.purgeRecycled,
+      RESTORE_PATH: mod.RESTORE_PATH,
+      PURGE_PATH: mod.PURGE_PATH,
+    }
   } else {
     root.WCSyncNet = mod
   }
@@ -41,6 +47,9 @@
   var READ_PATH = '/writing-studio/api/clientZoneRead'
   var DELETE_PATH = '/writing-studio/api/clientZoneDelete'
   var SAVE_PATH = '/writing-studio/api/clientZoneSave'
+  // spec 2026-09-30 §3.1/§3.2：回收还原（回收 → 正文）与彻底删除（真删回收件 + 硬删标记）
+  var RESTORE_PATH = '/writing-studio/api/clientZoneRestore'
+  var PURGE_PATH = '/writing-studio/api/clientZonePurge'
 
   var LIST_TIMEOUT_MS = 8000
   var READ_TIMEOUT_MS = 20000
@@ -79,6 +88,31 @@
     } finally {
       clearTimeout(timer)
       if (outer) outer.removeEventListener('abort', onOuter)
+    }
+  }
+
+  /**
+   * 带超时的 POST JSON（与 getJson 对称）；网络/超时 ⇒ 抛（调用方 catch 成 `{ok:false}`）。
+   * @returns {Promise<{status:number, json:object|null, raw:string}>}
+   */
+  async function postJson(url, bodyObj, timeoutMs, outer) {
+    var ctl = new AbortController()
+    var timer = setTimeout(function () { ctl.abort() }, timeoutMs)
+    try {
+      var res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj),
+        signal: outer || ctl.signal,
+        credentials: 'same-origin',
+      })
+      var raw = ''
+      try { raw = await res.text() } catch (e) { /* 无体 */ }
+      var json = null
+      try { json = raw ? JSON.parse(raw) : null } catch (e) { json = null }
+      return { status: res.status, json: json, raw: raw }
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -177,6 +211,68 @@
       return { ok: false, status: 0, error: (e && e.message) || String(e) }
     } finally {
       clearTimeout(timer)
+    }
+  }
+
+  /**
+   * **从云端回收还原**最新一件回正文（spec 2026-09-30 §3.1，`clientZoneRestore`）。
+   * 入参为**本地 rel**（`作品/文档.md`），函数内部换算成 `正文/` 前缀；永不抛。
+   * @param {string} localRel
+   * @param {{signal?:AbortSignal}} [opts]
+   * @returns {Promise<{ok:boolean, restored?:boolean, restoredFrom?:string, version?:string,
+   *                    status?:number, noArchive?:boolean, occupied?:boolean, error?:string}>}
+   *   `noArchive:true`（404 NO_ARCHIVE）⇒ 回收里没有，调用方改走补传；
+   *   `occupied:true`（409）⇒ 正文原位已有同名件，拒绝覆盖，交用户决策。
+   */
+  async function restoreDraft(localRel, opts) {
+    var o = opts || {}
+    var remoteRel = Sync.toRemoteRel(localRel)
+    if (!remoteRel) return { ok: false, error: 'BadRequest: 非法 relPath ' + String(localRel) }
+    try {
+      var r = await postJson(RESTORE_PATH, { relPath: remoteRel }, SAVE_TIMEOUT_MS, o.signal)
+      var d = r.json
+      if (r.status === 200 && d && d.ok === true) {
+        return {
+          ok: true,
+          restored: d.restored === true,
+          restoredFrom: typeof d.restoredFrom === 'string' ? d.restoredFrom : '',
+          version: typeof d.version === 'string' ? d.version : '',
+          status: 200,
+        }
+      }
+      var code = d && d.code
+      if (r.status === 404 || code === 'NO_ARCHIVE') {
+        return { ok: false, noArchive: true, status: r.status || 404, error: (d && d.error) || 'NO_ARCHIVE' }
+      }
+      if (r.status === 409 || code === 'VERSION_CONFLICT') {
+        return { ok: false, occupied: true, status: 409, error: (d && d.error) || '正文原位已有同名件' }
+      }
+      return { ok: false, status: r.status, error: (d && (d.error || d.code)) || ('HTTP ' + r.status) }
+    } catch (e) {
+      return { ok: false, status: 0, error: (e && e.message) || String(e) }
+    }
+  }
+
+  /**
+   * **彻底删除云端回收件**并追加硬删标记（spec 2026-09-30 §3.2/§3.3，`clientZonePurge`）。
+   * 入参为**本地 rel**；`purged:0` 也视为成功（幂等打标记，防长期离线端复活）。永不抛。
+   * @param {string} localRel
+   * @param {{signal?:AbortSignal}} [opts]
+   * @returns {Promise<{ok:boolean, purged?:number, status?:number, error?:string}>}
+   */
+  async function purgeRecycled(localRel, opts) {
+    var o = opts || {}
+    var remoteRel = Sync.toRemoteRel(localRel)
+    if (!remoteRel) return { ok: false, error: 'BadRequest: 非法 relPath ' + String(localRel) }
+    try {
+      var r = await postJson(PURGE_PATH, { relPath: remoteRel }, SAVE_TIMEOUT_MS, o.signal)
+      var d = r.json
+      if (r.status === 200 && d && d.ok === true) {
+        return { ok: true, purged: Number(d.purged) || 0, status: 200 }
+      }
+      return { ok: false, status: r.status, error: (d && (d.error || d.code)) || ('HTTP ' + r.status) }
+    } catch (e) {
+      return { ok: false, status: 0, error: (e && e.message) || String(e) }
     }
   }
 
@@ -342,10 +438,14 @@
     READ_PATH: READ_PATH,
     DELETE_PATH: DELETE_PATH,
     SAVE_PATH: SAVE_PATH,
+    RESTORE_PATH: RESTORE_PATH,
+    PURGE_PATH: PURGE_PATH,
     listDrafts: listDrafts,
     readDraft: readDraft,
     saveDraft: saveDraft,
     deleteDraft: deleteDraft,
+    restoreDraft: restoreDraft,
+    purgeRecycled: purgeRecycled,
     toBoardRemoteRel: toBoardRemoteRel,
     saveBoard: saveBoard,
     readBoard: readBoard,

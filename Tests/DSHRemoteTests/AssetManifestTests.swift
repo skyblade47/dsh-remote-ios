@@ -2,8 +2,8 @@ import XCTest
 @testable import DSHRemote
 
 final class AssetManifestTests: XCTestCase {
-    func testWhitelistContainsTwentyFourAssets() {
-        XCTAssertEqual(AssetManifest.names.count, 24)
+    func testWhitelistContainsThirtyAssets() {
+        XCTAssertEqual(AssetManifest.names.count, 30)
         XCTAssertTrue(AssetManifest.isAsset("writing-count-core.js"))
         XCTAssertTrue(AssetManifest.isAsset("sensitive-words.js"))
         XCTAssertTrue(AssetManifest.isAsset("sensitive.js"))
@@ -18,6 +18,14 @@ final class AssetManifestTests: XCTestCase {
         XCTAssertTrue(AssetManifest.isAsset("coach-toolbar.js"))
         XCTAssertTrue(AssetManifest.isAsset("coach-role.js"))
         XCTAssertTrue(AssetManifest.isAsset("coach-toolbar-net.js"))
+        // 创作教练 F5–F8 四件套（2026-12-05 自 PC 对齐）
+        XCTAssertTrue(AssetManifest.isAsset("coach-suggestion-audit.js"))
+        XCTAssertTrue(AssetManifest.isAsset("coach-ledger.js"))
+        XCTAssertTrue(AssetManifest.isAsset("coach-poll-core.js"))
+        XCTAssertTrue(AssetManifest.isAsset("coach-actions.js"))
+        // 会话保活（教练对话按文档持久化）
+        XCTAssertTrue(AssetManifest.isAsset("session-cache-core.js"))
+        XCTAssertTrue(AssetManifest.isAsset("session-cache-ios.js"))
     }
 
     func testContentTypeByExtension() {

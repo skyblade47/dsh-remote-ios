@@ -7,7 +7,7 @@
  *   （口径对齐服务端 resolveRoleId：先精确「创作教练」，再包含匹配；都没有则回落首个会话）
  *   → saveConfig 持久化为 coachRole.defaultSessionId → 直接打开。仅在拉取/保存失败时 alert。
  * fail-soft：桥超时/字段全空/入口函数缺失一律静默或 alert，绝不抛未捕获异常。
- * 固定到记录板等原生能力（coachPin*）iOS 不具备，由 coach-chat-net 内部判空自行降级，本文件不处理。
+ * 固定到记录板（coachPin*）已由原生桥提供（2026-12-05 对齐 PC），本文件不处理。
  */
 (function () {
   'use strict'

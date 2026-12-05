@@ -429,6 +429,124 @@ final class AppDataStore {
         return ["ok": true, "report": report]
     }
 
+    // MARK: - 创作教练「固定到记录板」（对齐 PC main.js：按文档隔离、不进工作区）
+
+    static let coachPinMax = 200       // 目录下最多保留的文档文件数
+    static let coachPinFileMax = 200   // 单文档最多保留条数
+    static let coachChatFileMax = 50   // 教练对话最多保留的文档数（对齐 session-cache-core COACH_DOCS_MAX）
+
+    private func coachPinDir() -> URL { dataDir.appendingPathComponent("coach-pins") }
+    private func coachChatDir() -> URL { dataDir.appendingPathComponent("coach-chat") }
+
+    func coachPinSave(root: String, payload: [String: Any]) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let rel = (payload["relPath"] as? String)?.trimmingJava() ?? ""
+        if rel.isEmpty { return fail("BadRequest: 缺 relPath") }
+        let text = (payload["text"] as? String)?.trimmingJava() ?? ""
+        if text.isEmpty { return fail("BadRequest: 固定内容为空") }
+
+        let file = coachPinDir().appendingPathComponent(
+            Self.proofCacheKey(forRoot: root, relPath: rel) + ".json")
+        var pins: [Any] = []
+        if let raw = try? readText(file),
+           let parsed = try? jsonParse(raw),
+           let map = parsed as? [String: Any],
+           let old = map["pins"] as? [Any] {
+            pins = old
+        }
+        let id = (payload["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "pin-\(nowMillis())"
+        var pinnedAt = nowMillis()
+        if let n = payload["pinnedAt"] as? NSNumber { pinnedAt = n.int64Value }
+        let pin: [String: Any] = [
+            "id": id,
+            "relPath": rel,
+            "role": (payload["role"] as? String) ?? "assistant",
+            "text": text,
+            "sessionId": (payload["sessionId"] as? String) ?? "",
+            "pinnedAt": pinnedAt,
+        ]
+        pins.append(pin)
+        if pins.count > Self.coachPinFileMax {
+            pins = Array(pins.suffix(Self.coachPinFileMax))
+        }
+        do {
+            let record: [String: Any] = ["relPath": rel, "pins": pins]
+            try writeWhole(file, text: try jsonStringify(record))
+            pruneDir(coachPinDir(), max: Self.coachPinMax)
+            return ["ok": true, "count": Int64(pins.count)]
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
+    func coachPinLoad(root: String, relPath: String?) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let rel = (relPath ?? "").trimmingJava()
+        if rel.isEmpty { return fail("BadRequest: 缺 relPath") }
+        let file = coachPinDir().appendingPathComponent(
+            Self.proofCacheKey(forRoot: root, relPath: rel) + ".json")
+        var pins: [Any] = []
+        if let raw = try? readText(file),
+           let parsed = try? jsonParse(raw),
+           let map = parsed as? [String: Any],
+           let list = map["pins"] as? [Any] {
+            pins = list
+        }
+        return ["ok": true, "pins": pins]
+    }
+
+    // MARK: - 教练对话按文档持久化（对齐 PC session-cache-idb 的 coach store）
+
+    func coachChatSave(_ envelope: [String: Any]) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = (envelope["key"] as? String)?.trimmingJava() ?? ""
+        if key.isEmpty { return fail("BadRequest: 缺 key") }
+        guard envelope["messages"] is [Any] else { return fail("BadRequest: 缺 messages") }
+        guard let array = envelope["messages"] as? [Any], !array.isEmpty else {
+            return fail("BadRequest: messages 为空")
+        }
+        let file = coachChatDir().appendingPathComponent(
+            String(Self.sha1Hex(key).prefix(40)) + ".json")
+        do {
+            try writeWhole(file, text: try jsonStringify(envelope))
+            pruneDir(coachChatDir(), max: Self.coachChatFileMax)
+            return ["ok": true]
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
+    func coachChatLoad(_ key: String) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let k = key.trimmingJava()
+        if k.isEmpty { return fail("BadRequest: 缺 key") }
+        let file = coachChatDir().appendingPathComponent(
+            String(Self.sha1Hex(k).prefix(40)) + ".json")
+        var envelope: Any = NSNull()
+        if let raw = try? readText(file),
+           let parsed = try? jsonParse(raw),
+           let map = parsed as? [String: Any],
+           (map["key"] as? String) == k {
+            envelope = map
+        }
+        return ["ok": true, "envelope": envelope]
+    }
+
+    /// 目录级 LRU 剪枝：按 mtime 升序删最旧，保留 max 个文件（与 proofPrune 同口径）。
+    private func pruneDir(_ dir: URL, max: Int) {
+        let files = ((try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasSuffix(".json") }
+        if files.count <= max { return }
+        let sorted = files.sorted { mtimeMillis($0) < mtimeMillis($1) }
+        for f in sorted.prefix(files.count - max) { tryDelete(f) }
+    }
+
     // MARK: - baseline / last-session
 
     func readBaseline() -> [String: Any] {
